@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ReferenceLine, ResponsiveContainer } from 'recharts';
-import { LayoutDashboard, Activity, Cpu, TrendingUp, Gauge, Menu, X, History } from 'lucide-react';
+import { LayoutDashboard, Activity, Cpu, TrendingUp, Gauge, Menu, X, History, Info } from 'lucide-react';
 
 // Set this to your deployed Render backend URL once you have it, e.g.
 // const API_BASE_URL = 'https://motor-vibration-backend.onrender.com';
@@ -28,23 +28,52 @@ const SIDEBAR = {
   textActive: '#D97706',
 };
 
-// 1500rpm no-load condition. Previous (1310rpm, VFD-reduced) set, for
+// Bearing 6201 (changed from 6201ZZC3) @ 1500rpm no-load. FTF/BPFO/BSF/BPFI
+// = datasheet ratio (given "@ 60rpm" i.e. per 1 Hz shaft) x 25 Hz actual
+// shaft speed: FTF=0.365 BPFO=2.553 BSF=3.425 BPFI=4.447. Datasheet's BSF
+// row already = 2x its BRF row (rolling-element self-rotation freq, not
+// separately tracked here) -- the usual ball-defect-strikes-both-races
+// convention, matches how this app has always used BSF. 1x/2x/3x are pure
+// shaft-speed harmonics, independent of bearing geometry -- unchanged by
+// this swap. NOTE: 6201 and 6201ZZC3 normally share identical ball
+// count/diameter/pitch-diameter (ZZ=shields, C3=clearance class -- neither
+// enters the kinematic fault-frequency formulas), so these ratios would
+// kinematically be expected to match the old 6201ZZC3 ones too -- the small
+// difference below vs. the previous set is most likely the two numbers
+// coming from different reference sources, not a real physical difference.
+// Previous (6201ZZC3) @ 1500rpm, for reference: FTF=9.15 BPFO=64.03
+// BSF=86.52 BPFI=110.97. Previous (1310rpm, VFD-reduced) 6201ZZC3 set, for
 // reference: 1x=21.83 2x=43.67 3x=65.5 FTF=7.99 BPFO=55.92 BSF=75.56 BPFI=96.91
-// All scale linearly with shaft speed -- recomputed as (1500/1310) x old value.
 const FAULT_FREQS = [
   { name: '1x', freq: 25, color: COLORS.cyan },
   { name: '2x', freq: 50, color: COLORS.cyan },
   { name: '3x', freq: 75, color: COLORS.cyan },
-  { name: 'FTF', freq: 9.15, color: COLORS.red },
-  { name: 'BPFO', freq: 64.03, color: COLORS.red },
-  { name: 'BSF', freq: 86.52, color: COLORS.red },
-  { name: 'BPFI', freq: 110.97, color: COLORS.red },
+  { name: 'FTF', freq: 9.125, color: COLORS.red },
+  { name: 'BPFO', freq: 63.825, color: COLORS.red },
+  { name: 'BSF', freq: 85.625, color: COLORS.red },
+  { name: 'BPFI', freq: 111.175, color: COLORS.red },
 ];
 
+// Thai hover-tooltip text for the Signal Analysis page (Marker Readout panel
+// + RMS/Crest Factor/Kurtosis stat cards). Single source -- edit descriptions
+// HERE ONLY, both places read from this object, nothing else to touch.
+const METRIC_INFO = {
+  '1x': 'ความถี่รอบหมุนหลักของเพลามอเตอร์ (running speed)',
+  '2x': 'ฮาร์มอนิกที่ 2 ของความถี่รอบหมุน ',
+  '3x': 'ฮาร์มอนิกที่ 3 ของความถี่รอบหมุน',
+  'FTF': 'ความถี่ความเสียหายที่ตัวคุม/รังลูกปืน (Cage Fault)',
+  'BPFO': 'ความถี่ความเสียหายที่รางวิ่งแหวนวงนอก (Outer Race Fault)',
+  'BSF': 'ความถี่การหมุนรอบตัวเองของเม็ดลูกปืน (Ball Defect)',
+  'BPFI': 'ความถี่ความเสียหายที่รางวิ่งแหวนวงใน (Inner Race Fault)',
+  'RMS': 'รากที่สองของค่าเฉลี่ยกำลังสองของสัญญาณ บ่งบอกระดับพลังงาน/ความรุนแรงของการสั่นสะเทือนโดยรวม',
+  'Crest Factor': 'อัตราส่วนค่าพีคสูงสุดต่อค่า RMS ใช้ตรวจจับแรงกระแทกแหลมคมที่ดู RMS เพียงอย่างเดียวอาจมองไม่เห็น',
+  'Kurtosis': 'ค่าความโด่งของสัญญาณ ค่าสูงบ่งชี้ลักษณะกระแทกเป็นพัก ๆ ซึ่งพบได้บ่อยในระยะเริ่มต้นของความเสียหายตลับลูกปืน',
+};
+
 const CHANNELS = [
-  { id: 'x', label: 'X-Axis' },
-  { id: 'y', label: 'Y-Axis' },
-  { id: 'z', label: 'Z-Axis' },
+  { id: 'x', label: 'แกน X' },
+  { id: 'y', label: 'แกน Y' },
+  { id: 'z', label: 'แกน Z' },
 ];
 
 // Hoisted from OverviewPage so HistoryPage's label filter can use the same list.
@@ -52,13 +81,13 @@ const TRAINING_LABELS = ['normal', 'bpfo', 'bpfi', 'ftf', 'bsf'];
 
 function formatDuration(ms) {
   const sec = Math.floor(ms / 1000);
-  if (sec < 60) return `${sec}s`;
+  if (sec < 60) return `${sec} วิ`;
   const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m ${sec % 60}s`;
+  if (min < 60) return `${min} นาที ${sec % 60} วิ`;
   const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr}h ${min % 60}m`;
+  if (hr < 24) return `${hr} ชม. ${min % 60} นาที`;
   const day = Math.floor(hr / 24);
-  return `${day}d ${hr % 24}h`;
+  return `${day} วัน ${hr % 24} ชม.`;
 }
 
 function zipSpectrum(freqs, mags) {
@@ -226,10 +255,57 @@ function Panel({ title, right, children, className = '' }) {
   );
 }
 
-function StatCard({ label, value, unit }) {
+// Small hover-triggered info bubble. Plain onMouseEnter/Leave state rather
+// than Tailwind's group-hover variant, so it doesn't depend on that variant
+// being present in whatever Tailwind build/purge config this project uses --
+// matches the rest of the file's habit of inline `style` for anything that
+// isn't pure layout.
+function InfoTip({ text }) {
+  const [show, setShow] = useState(false);
+  if (!text) return null;
+  return (
+    <span
+      style={{ position: 'relative', display: 'inline-flex', verticalAlign: 'middle' }}
+      onMouseEnter={() => setShow(true)}
+      onMouseLeave={() => setShow(false)}
+    >
+      <Info size={12} style={{ color: COLORS.textSecondary, cursor: 'help' }} />
+      {show && (
+        <div
+          role="tooltip"
+          style={{
+            position: 'absolute',
+            bottom: '140%',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            background: COLORS.textPrimary,
+            color: '#FFFFFF',
+            fontSize: '11px',
+            lineHeight: 1.4,
+            padding: '6px 9px',
+            borderRadius: '6px',
+            maxWidth: '240px',
+            width: 'max-content',
+            zIndex: 50,
+            boxShadow: '0 2px 8px rgba(15,23,42,0.25)',
+            fontWeight: 400,
+            fontFamily: 'inherit',
+          }}
+        >
+          {text}
+        </div>
+      )}
+    </span>
+  );
+}
+
+function StatCard({ label, value, unit, tooltip }) {
   return (
     <div style={{ background: COLORS.panelAlt, border: `1px solid ${COLORS.border}` }} className="rounded-lg px-4 py-3">
-      <div style={{ color: COLORS.textSecondary }} className="text-xs uppercase tracking-wider mb-1">{label}</div>
+      <div style={{ color: COLORS.textSecondary }} className="text-xs uppercase tracking-wider mb-1 flex items-center gap-1">
+        {label}
+        <InfoTip text={tooltip} />
+      </div>
       <div style={{ color: COLORS.textPrimary, fontFamily: '"JetBrains Mono", monospace' }} className="text-xl font-semibold">
         {value}<span style={{ color: COLORS.textSecondary }} className="text-xs ml-1">{unit}</span>
       </div>
@@ -271,10 +347,10 @@ function OverviewPage({ latest, history, session, startSession, sessionBusy, ses
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
-      <Panel title="Recording Session" className="lg:col-span-5">
+      <Panel title="การบันทึกเซสชัน" className="lg:col-span-5">
         <div className="flex items-center justify-between flex-wrap gap-3 mb-3">
           <div>
-            <span style={{ color: COLORS.textSecondary }} className="text-sm">Currently labeling as </span>
+            <span style={{ color: COLORS.textSecondary }} className="text-sm">กำลังบันทึกด้วย label </span>
             <span style={{ color: session.label === 'unlabeled' ? COLORS.red : COLORS.amber, fontFamily: '"JetBrains Mono", monospace' }} className="text-sm font-bold uppercase">
               {session.label}
             </span>
@@ -286,11 +362,11 @@ function OverviewPage({ latest, history, session, startSession, sessionBusy, ses
 
         {sessionError && (
           <div style={{ background: '#FEF2F2', border: '1px solid #FECACA', color: COLORS.red }} className="rounded-lg p-3 mb-3 text-xs break-words">
-            Couldn't start session: {sessionError}
+            เริ่ม session ไม่สำเร็จ: {sessionError}
           </div>
         )}
 
-        <div style={{ color: COLORS.textSecondary }} className="text-xs uppercase tracking-wider mb-1.5">Known condition (training data collection)</div>
+        <div style={{ color: COLORS.textSecondary }} className="text-xs uppercase tracking-wider mb-1.5">สภาวะที่ทราบแน่ชัด (เก็บข้อมูลสำหรับเทรนโมเดล)</div>
         <div className="flex gap-2 flex-wrap mb-3">
           {TRAINING_LABELS.map((l) => (
             <button
@@ -310,7 +386,7 @@ function OverviewPage({ latest, history, session, startSession, sessionBusy, ses
           ))}
         </div>
 
-        <div style={{ color: COLORS.textSecondary }} className="text-xs uppercase tracking-wider mb-1.5">Real use (condition unknown -- rely on AI Prediction tab instead)</div>
+        <div style={{ color: COLORS.textSecondary }} className="text-xs uppercase tracking-wider mb-1.5">ใช้งานจริง (ไม่ทราบสภาวะ -- ให้ดูที่แท็บ AI Prediction แทน)</div>
         <button
           disabled={sessionBusy}
           onClick={() => startSession('monitoring')}
@@ -322,15 +398,15 @@ function OverviewPage({ latest, history, session, startSession, sessionBusy, ses
           }}
           className="text-xs px-3 py-1.5 rounded uppercase font-medium"
         >
-          Start Monitoring (unknown state)
+          Start Monitoring (ไม่ทราบสถานะ)
         </button>
 
         <div style={{ color: COLORS.textSecondary }} className="text-xs mt-3">
-          Only click a "known condition" button when you actually know the ground truth (e.g. right after installing a specific damaged bearing). Otherwise click "Start Monitoring" -- this keeps real-world unknown-state data from being silently mislabeled with whatever training label was last active.
+          กดปุ่ม "สภาวะที่ทราบแน่ชัด" เฉพาะตอนที่รู้คำตอบจริงแน่นอน (เช่น หลังติดตั้งตลับลูกปืนที่เสียโดยรู้ชนิดความเสียหายแล้ว) ถ้าไม่แน่ใจให้กด "Start Monitoring" แทน -- ป้องกันไม่ให้ข้อมูลสถานะที่ไม่ทราบจริงถูกติด label ผิดเป็น label การเทรนล่าสุดที่เคยเลือกไว้โดยไม่ตั้งใจ
         </div>
       </Panel>
 
-      <Panel title="Sensor Readings" className="lg:col-span-3">
+      <Panel title="ค่าที่อ่านได้จากเซนเซอร์" className="lg:col-span-3">
         <div className="grid grid-cols-3 gap-2">
           {CHANNELS.map((ch) => {
             const val = latest?.[ch.id]?.rms;
@@ -340,27 +416,27 @@ function OverviewPage({ latest, history, session, startSession, sessionBusy, ses
           })}
         </div>
         <div style={{ color: COLORS.textSecondary }} className="text-xs mt-3">
-          Layout supports additional channels (e.g. temperature, current) as new sensors are added -- each is one more card, no page redesign needed.
+          การจัดวางนี้รองรับช่องสัญญาณเพิ่มเติมได้ (เช่น อุณหภูมิ, กระแสไฟฟ้า) เมื่อมีเซนเซอร์ใหม่เพิ่มเข้ามา -- แค่เพิ่มการ์ดใบเดียว ไม่ต้องออกแบบหน้าใหม่เลย
         </div>
       </Panel>
 
-      <Panel title="Fault Classification" className="lg:col-span-2">
+      <Panel title="จำแนกความผิดปกติ" className="lg:col-span-2">
         <div style={{ color: COLORS.textSecondary }} className="text-sm py-4 text-center">
-          Model not trained yet. This panel will show Normal / BPFO / BPFI / FTF / BSF once the Random Forest model is added.
+          ยังไม่ได้เทรนโมเดล ส่วนนี้จะแสดงผลเป็น Normal / BPFO / BPFI / FTF / BSF หลังจากเพิ่มโมเดล Random Forest แล้ว
         </div>
       </Panel>
 
-      <Panel title="Key Information" className="lg:col-span-3">
+      <Panel title="ข้อมูลสำคัญ" className="lg:col-span-3">
         <div className="grid grid-cols-2 gap-3 text-sm">
-          <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>Bearing</span><span>6201ZZC3</span></div>
-          <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>Mount</span><span>DE housing</span></div>
-          <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>Running speed</span><span style={{ fontFamily: '"JetBrains Mono", monospace' }}>1500 RPM</span></div>
-          <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>Sample rate</span><span style={{ fontFamily: '"JetBrains Mono", monospace' }}>{latest?.sample_rate ?? '--'} Hz</span></div>
-          <div className="flex justify-between col-span-2"><span style={{ color: COLORS.textSecondary }}>Last reading</span><span style={{ fontFamily: '"JetBrains Mono", monospace' }}>{latest?.timestamp ? new Date(latest.timestamp).toLocaleString() : '--'}</span></div>
+          <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>ตลับลูกปืน</span><span>6201</span></div>
+          <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>จุดติดตั้ง</span><span>เรือนลูกปืนด้าน DE</span></div>
+          <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>ความเร็วรอบ</span><span style={{ fontFamily: '"JetBrains Mono", monospace' }}>1500 RPM</span></div>
+          <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>อัตราการสุ่มตัวอย่าง</span><span style={{ fontFamily: '"JetBrains Mono", monospace' }}>{latest?.sample_rate ?? '--'} Hz</span></div>
+          <div className="flex justify-between col-span-2"><span style={{ color: COLORS.textSecondary }}>ข้อมูลล่าสุด</span><span style={{ fontFamily: '"JetBrains Mono", monospace' }}>{latest?.timestamp ? new Date(latest.timestamp).toLocaleString() : '--'}</span></div>
         </div>
       </Panel>
 
-      <Panel title="RMS Trend" className="lg:col-span-2">
+      <Panel title="แนวโน้ม RMS" className="lg:col-span-2">
         <ResponsiveContainer width="100%" height={140}>
           <LineChart data={rmsTrendData} margin={{ top: 5, right: 10, left: -20, bottom: 0 }}>
             <CartesianGrid stroke={COLORS.border} strokeDasharray="2 4" />
@@ -435,11 +511,11 @@ function SignalAnalysisPage({ latest, deviceId }) {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
-        <Panel title={`Time Waveform - ${axis.toUpperCase()}`} className="lg:col-span-3">
+        <Panel title={`รูปคลื่นสัญญาณ - ${axis.toUpperCase()}`} className="lg:col-span-3">
           <ResponsiveContainer width="100%" height={160}>
             <LineChart data={waveform} margin={{ top: 10, right: 10, left: -10, bottom: 0 }}>
               <CartesianGrid stroke={COLORS.border} strokeDasharray="2 4" />
-              <XAxis dataKey="t" type="number" domain={[0, waveformDuration]} ticks={makeTicks(waveformDuration, 6)} tickFormatter={(v) => v.toFixed(2)} allowDataOverflow stroke={COLORS.textSecondary} tick={{ fontSize: 10 }} label={{ value: 's', position: 'insideBottomRight', offset: -2, fill: COLORS.textSecondary, fontSize: 10 }} />
+              <XAxis dataKey="t" type="number" domain={[0, waveformDuration]} ticks={makeTicks(waveformDuration, 6)} tickFormatter={(v) => v.toFixed(2)} allowDataOverflow stroke={COLORS.textSecondary} tick={{ fontSize: 10 }} label={{ value: 'วิ', position: 'insideBottomRight', offset: -2, fill: COLORS.textSecondary, fontSize: 10 }} />
               <YAxis stroke={COLORS.textSecondary} tick={{ fontSize: 10 }} />
               <Tooltip contentStyle={{ background: COLORS.panel, border: `1px solid ${COLORS.border}`, fontSize: 11 }} />
               <Line type="monotone" dataKey="v" stroke={COLORS.cyan} strokeWidth={1} dot={false} isAnimationActive={false} />
@@ -447,63 +523,65 @@ function SignalAnalysisPage({ latest, deviceId }) {
           </ResponsiveContainer>
         </Panel>
 
-        <Panel title="Signal Info">
+        <Panel title="ข้อมูลสัญญาณ">
           <div className="space-y-2 text-sm">
-            <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>Sampling rate</span><span style={{ fontFamily: '"JetBrains Mono", monospace' }}>{latest?.sample_rate ?? '--'} Hz</span></div>
+            <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>อัตราการสุ่มตัวอย่าง</span><span style={{ fontFamily: '"JetBrains Mono", monospace' }}>{latest?.sample_rate ?? '--'} Hz</span></div>
             <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>Window</span><span>Hanning</span></div>
-            <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>Sensor</span><span>ADXL335</span></div>
-            <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>Channel</span><span>{axis.toUpperCase()}</span></div>
+            <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>เซนเซอร์</span><span>ADXL335</span></div>
+            <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>แกน</span><span>{axis.toUpperCase()}</span></div>
           </div>
         </Panel>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
         <Panel
-          title={`FFT Spectrum - ${axis.toUpperCase()}`}
+          title={`สเปกตรัม FFT - ${axis.toUpperCase()}`}
           className="lg:col-span-3"
           right={
             <div className="flex items-center gap-3 text-xs">
               {deviceId && (
                 <label className="flex items-center gap-1.5" style={{ color: COLORS.textSecondary }}>
                   <input type="checkbox" checked={averaged} onChange={(e) => setAveraged(e.target.checked)} />
-                  Avg last
+                  เฉลี่ย
                   <input type="number" min="1" value={avgN} disabled={!averaged}
                     onChange={(e) => setAvgN(Math.max(1, Number(e.target.value) || 1))}
                     style={inputStyle} className="w-10 rounded px-1 py-0.5" />
+                  ค่าล่าสุด
                 </label>
               )}
               <label className="flex items-center gap-1.5" style={{ color: COLORS.textSecondary }}>
-                Max Hz
+                Hz สูงสุด
                 <input type="number" value={maxFreq} onChange={(e) => setMaxFreq(e.target.value)}
                   style={inputStyle} className="w-16 rounded px-1.5 py-0.5" />
               </label>
               <label className="flex items-center gap-1.5" style={{ color: COLORS.textSecondary }}>
-                Max Amp
+                แอมพลิจูดสูงสุด
                 <input type="number" value={maxAmp} onChange={(e) => setMaxAmp(e.target.value)}
-                  placeholder="auto" style={inputStyle} className="w-16 rounded px-1.5 py-0.5" />
+                  placeholder="อัตโนมัติ" style={inputStyle} className="w-16 rounded px-1.5 py-0.5" />
               </label>
             </div>
           }
         >
           <SpectrumChart data={spectrum} maxFreq={maxFreq} maxAmp={maxAmp} />
           <div className="flex gap-4 mt-1 flex-wrap items-center">
-            <div className="flex items-center gap-1.5"><span style={{ background: COLORS.cyan }} className="w-2 h-2 rounded-full inline-block" /><span style={{ color: COLORS.textSecondary }} className="text-xs">Running speed harmonics</span></div>
-            <div className="flex items-center gap-1.5"><span style={{ background: COLORS.red }} className="w-2 h-2 rounded-full inline-block" /><span style={{ color: COLORS.textSecondary }} className="text-xs">Bearing fault frequencies</span></div>
+            <div className="flex items-center gap-1.5"><span style={{ background: COLORS.cyan }} className="w-2 h-2 rounded-full inline-block" /><span style={{ color: COLORS.textSecondary }} className="text-xs">ฮาร์มอนิกของความเร็วรอบ</span></div>
+            <div className="flex items-center gap-1.5"><span style={{ background: COLORS.red }} className="w-2 h-2 rounded-full inline-block" /><span style={{ color: COLORS.textSecondary }} className="text-xs">ความถี่ความเสียหายของตลับลูกปืน</span></div>
             {averaged && (
               <span style={{ color: COLORS.textSecondary }} className="text-xs">
-                Averaged over {spectrumSource?.averaged_over ?? '--'} reading(s)
+                เฉลี่ยจากข้อมูล {spectrumSource?.averaged_over ?? '--'} ค่า
               </span>
             )}
           </div>
         </Panel>
 
-        <Panel title="Marker Readout">
+        <Panel title="ค่าที่จุด Marker">
           <div className="space-y-1.5 text-xs">
             {FAULT_FREQS.map((f) => (
               <div key={f.name} className="flex justify-between items-center">
                 <span className="flex items-center gap-1.5">
                   <span style={{ background: f.color }} className="w-1.5 h-1.5 rounded-full inline-block" />
                   <span style={{ color: COLORS.textPrimary }}>{f.name}</span>
+                  <InfoTip text={METRIC_INFO[f.name]} />
                 </span>
                 <span style={{ color: COLORS.textSecondary, fontFamily: '"JetBrains Mono", monospace' }}>{f.freq}Hz</span>
                 <span style={{ color: COLORS.textPrimary, fontFamily: '"JetBrains Mono", monospace' }}>{getAmplitudeAt(spectrum, f.freq).toFixed(4)}</span>
@@ -514,9 +592,9 @@ function SignalAnalysisPage({ latest, deviceId }) {
       </div>
 
       <div className="grid grid-cols-3 gap-4">
-        <StatCard label="RMS" value={axisData?.rms != null ? axisData.rms.toFixed(3) : '--'} unit="g" />
-        <StatCard label="Crest Factor" value={axisData?.crest_factor != null ? axisData.crest_factor.toFixed(2) : '--'} unit="" />
-        <StatCard label="Kurtosis" value={axisData?.kurtosis != null ? axisData.kurtosis.toFixed(2) : '--'} unit="" />
+        <StatCard label="RMS" value={axisData?.rms != null ? axisData.rms.toFixed(3) : '--'} unit="g" tooltip={METRIC_INFO['RMS']} />
+        <StatCard label="Crest Factor" value={axisData?.crest_factor != null ? axisData.crest_factor.toFixed(2) : '--'} unit="" tooltip={METRIC_INFO['Crest Factor']} />
+        <StatCard label="Kurtosis" value={axisData?.kurtosis != null ? axisData.kurtosis.toFixed(2) : '--'} unit="" tooltip={METRIC_INFO['Kurtosis']} />
       </div>
     </div>
   );
@@ -524,10 +602,10 @@ function SignalAnalysisPage({ latest, deviceId }) {
 
 function PredictionPage() {
   return (
-    <Panel title="AI Prediction">
+    <Panel title="พยากรณ์ด้วย AI">
       <div style={{ color: COLORS.textSecondary }} className="text-sm text-center py-16">
-        Model not trained yet.<br />
-        Fault classification, Remaining Useful Life, and Health Index will appear here once the Random Forest model is added in the next phase.
+        ยังไม่ได้เทรนโมเดล<br />
+        การจำแนกความผิดปกติ (Fault Classification), อายุการใช้งานคงเหลือ (Remaining Useful Life), และดัชนีสุขภาพ (Health Index) จะแสดงที่นี่หลังจากเพิ่มโมเดล Random Forest ในเฟสต่อไป
       </div>
     </Panel>
   );
@@ -542,7 +620,7 @@ function TrendPage({ history }) {
 
   return (
     <div className="space-y-4">
-      <Panel title="RMS Trend (X-Axis)">
+      <Panel title="แนวโน้ม RMS (แกน X)">
         <ResponsiveContainer width="100%" height={200}>
           <LineChart data={chartData} margin={{ top: 10, right: 10, left: -10, bottom: 0 }}>
             <CartesianGrid stroke={COLORS.border} strokeDasharray="2 4" />
@@ -555,9 +633,9 @@ function TrendPage({ history }) {
       </Panel>
 
       <div className="grid grid-cols-3 gap-4">
-        <StatCard label="Average" value={avg} unit="g" />
-        <StatCard label="Maximum" value={max} unit="g" />
-        <StatCard label="Minimum" value={min} unit="g" />
+        <StatCard label="ค่าเฉลี่ย" value={avg} unit="g" />
+        <StatCard label="ค่าสูงสุด" value={max} unit="g" />
+        <StatCard label="ค่าต่ำสุด" value={min} unit="g" />
       </div>
     </div>
   );
@@ -631,7 +709,7 @@ function HistoryPage() {
           style={{ color: COLORS.textSecondary, fontFamily: '"JetBrains Mono", monospace' }}
           className="text-xs"
         >
-          ← Back to session list
+          ← กลับไปที่รายการ session
         </button>
 
         <Panel title="Session">
@@ -648,16 +726,16 @@ function HistoryPage() {
             <span style={{ color: COLORS.textSecondary, fontFamily: '"JetBrains Mono", monospace' }} className="text-sm">· trial {selected.trial}</span>
             {detail?.timestamp && (
               <span style={{ color: COLORS.textSecondary }} className="text-xs">
-                · showing peak-RMS batch, recorded {new Date(detail.timestamp).toLocaleString()}
+                · แสดง batch ที่มี RMS สูงสุด, บันทึกเมื่อ {new Date(detail.timestamp).toLocaleString()}
               </span>
             )}
           </div>
         </Panel>
 
-        {detailLoading && <div style={{ color: COLORS.textSecondary }} className="text-sm">Loading...</div>}
+        {detailLoading && <div style={{ color: COLORS.textSecondary }} className="text-sm">กำลังโหลด...</div>}
         {detailError && (
           <div style={{ background: '#FEF2F2', border: '1px solid #FECACA', color: COLORS.red }} className="rounded-lg p-3 text-sm">
-            Can't load session: {detailError}
+            โหลด session ไม่ได้: {detailError}
           </div>
         )}
         {detail && !detailError && <SignalAnalysisPage latest={detail} />}
@@ -668,28 +746,28 @@ function HistoryPage() {
   // List view
   return (
     <div className="space-y-4">
-      <Panel title="Filters">
+      <Panel title="ตัวกรอง">
         <div className="flex gap-3 flex-wrap">
           <select value={deviceFilter} onChange={(e) => setDeviceFilter(e.target.value)} style={selectStyle} className="text-xs px-3 py-1.5 rounded uppercase font-medium">
-            <option value="">All devices</option>
+            <option value="">อุปกรณ์ทั้งหมด</option>
             {devices.map((d) => <option key={d} value={d}>{d}</option>)}
           </select>
           <select value={labelFilter} onChange={(e) => setLabelFilter(e.target.value)} style={selectStyle} className="text-xs px-3 py-1.5 rounded uppercase font-medium">
-            <option value="">All labels</option>
+            <option value="">label ทั้งหมด</option>
             {[...TRAINING_LABELS, 'monitoring', 'unlabeled'].map((l) => <option key={l} value={l}>{l}</option>)}
           </select>
         </div>
       </Panel>
 
-      <Panel title="Sessions by day">
-        {loading && <div style={{ color: COLORS.textSecondary }} className="text-sm">Loading...</div>}
+      <Panel title="Session แยกตามวัน">
+        {loading && <div style={{ color: COLORS.textSecondary }} className="text-sm">กำลังโหลด...</div>}
         {error && (
           <div style={{ background: '#FEF2F2', border: '1px solid #FECACA', color: COLORS.red }} className="rounded-lg p-3 text-sm">
-            Can't load history: {error}
+            โหลดประวัติไม่ได้: {error}
           </div>
         )}
         {!loading && !error && days.length === 0 && (
-          <div style={{ color: COLORS.textSecondary }} className="text-sm">No sessions recorded yet.</div>
+          <div style={{ color: COLORS.textSecondary }} className="text-sm">ยังไม่มี session ที่บันทึกไว้</div>
         )}
         {days.map((day) => (
           <div key={day.date} className="mb-5 last:mb-0">
@@ -715,7 +793,7 @@ function HistoryPage() {
                       </span>
                     </div>
                     <div style={{ color: COLORS.textSecondary, fontFamily: '"JetBrains Mono", monospace' }} className="text-xs shrink-0">
-                      avg RMS {s.avg_rms.x?.toFixed(3) ?? '--'} / {s.avg_rms.y?.toFixed(3) ?? '--'} / {s.avg_rms.z?.toFixed(3) ?? '--'} g
+                      RMS เฉลี่ย {s.avg_rms.x?.toFixed(3) ?? '--'} / {s.avg_rms.y?.toFixed(3) ?? '--'} / {s.avg_rms.z?.toFixed(3) ?? '--'} g
                     </div>
                   </button>
                 );
@@ -751,13 +829,13 @@ export default function MotorFaultDashboard() {
 
   const dataAgeMs = latest?.timestamp ? Date.now() - new Date(latest.timestamp).getTime() : null;
   const isStale = dataAgeMs !== null && dataAgeMs > 15000; // ESP32 sends roughly every 1s when actively running
-  let statusLabel = 'LIVE';
+  let statusLabel = 'ออนไลน์';
   let statusColor = COLORS.green;
   if (error) {
-    statusLabel = 'DISCONNECTED';
+    statusLabel = 'ขาดการเชื่อมต่อ';
     statusColor = COLORS.red;
   } else if (isStale) {
-    statusLabel = 'STALE';
+    statusLabel = 'ข้อมูลเก่า';
     statusColor = COLORS.amber;
   }
 
@@ -822,7 +900,7 @@ export default function MotorFaultDashboard() {
         <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
           <div>
             <div style={{ fontFamily: '"Space Grotesk", sans-serif' }} className="text-xl font-bold">{active.label}</div>
-            <div style={{ color: COLORS.textSecondary }} className="text-sm mt-1">ADXL335 (GY-61) · DE bearing housing · 6201ZZC3</div>
+            <div style={{ color: COLORS.textSecondary }} className="text-sm mt-1">ADXL335 (GY-61) · เรือนลูกปืนด้าน DE · 6201</div>
           </div>
           <div className="flex items-center gap-3">
             {devices.length > 0 ? (
@@ -842,7 +920,7 @@ export default function MotorFaultDashboard() {
                 ))}
               </select>
             ) : (
-              <span style={{ color: COLORS.textSecondary }} className="text-xs">No devices yet -- waiting for first ESP32</span>
+              <span style={{ color: COLORS.textSecondary }} className="text-xs">ยังไม่มีอุปกรณ์ -- กำลังรอ ESP32 เครื่องแรก</span>
             )}
             <div className="flex items-center gap-2">
               <span style={{ background: statusColor }} className="w-2.5 h-2.5 rounded-full inline-block animate-pulse" />
@@ -853,18 +931,18 @@ export default function MotorFaultDashboard() {
 
         {error && (
           <div style={{ background: '#FEF2F2', border: '1px solid #FECACA', color: COLORS.red }} className="rounded-lg p-3 mb-4 text-sm">
-            Can't reach backend: {error}. Check that API_BASE_URL points to your deployed Render service, that the backend is awake (first request after idle can take 30-50s), and that the ESP32 has sent at least one batch.
+            เชื่อมต่อ backend ไม่ได้: {error} เช็คว่า API_BASE_URL ชี้ไปที่ Render service ที่ deploy ไว้ถูกต้อง, backend ตื่นแล้ว (request แรกหลัง idle อาจใช้เวลา 30-50 วินาที), และ ESP32 ส่งข้อมูลมาแล้วอย่างน้อย 1 batch
           </div>
         )}
 
         {!error && isStale && (
           <div style={{ background: '#FFFBEB', border: '1px solid #FDE68A', color: COLORS.amber }} className="rounded-lg p-3 mb-4 text-sm">
-            Backend is reachable but the last reading is {formatDuration(dataAgeMs)} old -- the ESP32 doesn't appear to be actively sending right now. Check that it's powered on, connected to WiFi, and the sketch is running.
+            เชื่อมต่อ backend ได้ แต่ข้อมูลล่าสุดมีอายุ {formatDuration(dataAgeMs)} แล้ว -- ESP32 ดูเหมือนไม่ได้ส่งข้อมูลอยู่ในตอนนี้ เช็คว่าเปิดเครื่องอยู่ เชื่อมต่อ WiFi แล้ว และ sketch กำลังรันอยู่
           </div>
         )}
 
         {loading && !latest && !error && (
-          <div style={{ color: COLORS.textSecondary }} className="text-sm mb-4">Loading...</div>
+          <div style={{ color: COLORS.textSecondary }} className="text-sm mb-4">กำลังโหลด...</div>
         )}
 
         <ActivePage latest={latest} history={history} session={session} startSession={startSession} sessionBusy={sessionBusy} sessionError={sessionError} deviceId={selectedDevice} />
