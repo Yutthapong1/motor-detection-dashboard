@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ReferenceLine, ResponsiveContainer } from 'recharts';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ReferenceLine, ReferenceArea, ResponsiveContainer } from 'recharts';
 import { LayoutDashboard, Activity, Cpu, TrendingUp, Gauge, Menu, X, History, Info } from 'lucide-react';
 
 // Set this to your deployed Render backend URL once you have it, e.g.
@@ -58,16 +58,17 @@ const FAULT_FREQS = [
 // + RMS/Crest Factor/Kurtosis stat cards). Single source -- edit descriptions
 // HERE ONLY, both places read from this object, nothing else to touch.
 const METRIC_INFO = {
-  '1x': 'ความถี่รอบหมุนหลักของเพลามอเตอร์ (running speed)',
-  '2x': 'ฮาร์มอนิกที่ 2 ของความถี่รอบหมุน ',
-  '3x': 'ฮาร์มอนิกที่ 3 ของความถี่รอบหมุน',
-  'FTF': 'ความถี่ความเสียหายที่ตัวคุม/รังลูกปืน (Cage Fault)',
+  '1x': 'ความถี่รอบหมุนหลักของเพลามอเตอร์ (running speed) ถ้าแอมพลิจูดสูงผิดปกติ มักบ่งชี้ความไม่สมดุลของโรเตอร์ (unbalance)',
+  '2x': 'ฮาร์มอนิกที่ 2 ของความถี่รอบหมุน มักเด่นชัดกรณีเพลาเยื้องศูนย์ (misalignment)',
+  '3x': 'ฮาร์มอนิกที่ 3 ของความถี่รอบหมุน มักพบร่วมกับ 1x/2x ในกรณีเยื้องศูนย์รุนแรงหรือชิ้นส่วนหลวม (looseness)',
+  'FTF': 'ความถี่ความเสียหายที่ตัวคุม/รังลูกปืน (Cage Fault) คือความถี่การโคจรของชุดลูกปืนทั้งชุดรอบแกนเพลา',
   'BPFO': 'ความถี่ความเสียหายที่รางวิ่งแหวนวงนอก (Outer Race Fault)',
-  'BSF': 'ความถี่การหมุนรอบตัวเองของเม็ดลูกปืน (Ball Defect)',
+  'BSF': 'ความถี่การหมุนรอบตัวเองของเม็ดลูกปืน บ่งชี้ความเสียหายที่ตัวเม็ดลูกปืน (Ball Defect) ในทางปฏิบัติมักเห็นพีคเด่นที่ 2×BSF',
   'BPFI': 'ความถี่ความเสียหายที่รางวิ่งแหวนวงใน (Inner Race Fault)',
   'RMS': 'รากที่สองของค่าเฉลี่ยกำลังสองของสัญญาณ บ่งบอกระดับพลังงาน/ความรุนแรงของการสั่นสะเทือนโดยรวม',
   'Crest Factor': 'อัตราส่วนค่าพีคสูงสุดต่อค่า RMS ใช้ตรวจจับแรงกระแทกแหลมคมที่ดู RMS เพียงอย่างเดียวอาจมองไม่เห็น',
   'Kurtosis': 'ค่าความโด่งของสัญญาณ ค่าสูงบ่งชี้ลักษณะกระแทกเป็นพัก ๆ ซึ่งพบได้บ่อยในระยะเริ่มต้นของความเสียหายตลับลูกปืน',
+  'Velocity RMS': 'ความเร็วการสั่นสะเทือนแบบ RMS (mm/s) ในย่านความถี่กว้าง ใช้ตัดสินระดับความรุนแรงของเครื่องตาม ISO 10816-1 (Class I: เครื่องขนาดเล็ก ไม่เกิน 15 kW, Zone A-D) บอกว่าเครื่องสั่นแรงแค่ไหน ไม่ได้บอกว่าตลับลูกปืนเสียแบบไหน (ดูที่สเปกตรัมและ marker)',
 };
 
 const CHANNELS = [
@@ -78,6 +79,40 @@ const CHANNELS = [
 
 // Hoisted from OverviewPage so HistoryPage's label filter can use the same list.
 const TRAINING_LABELS = ['normal', 'bpfo', 'bpfi', 'ftf', 'bsf'];
+
+// Machine severity = broadband velocity RMS in mm/s, ISO 10816-1 class I (small machines, motors up to 15 kW):
+// Zone A < 0.71 <= B < 1.8 <= C < 4.5 <= D. The backend sends its own zone_bounds with every velocity value (single
+// source of truth); these are the fallback and what the Trend page draws -- keep in sync with VEL_ZONE_BOUNDS in main.py.
+const VEL_DEFAULT_BOUNDS = [0.71, 1.8, 4.5];
+const VEL_ZONES = [
+  { id: 'A', color: '#16A34A', label: 'ดีมาก', desc: 'ระดับของเครื่องใหม่' },
+  { id: 'B', color: '#65A30D', label: 'ปกติ', desc: 'เดินเครื่องต่อเนื่องได้' },
+  { id: 'C', color: '#D97706', label: 'เฝ้าระวัง', desc: 'ไม่ควรเดินเครื่องต่อเนื่องระยะยาว' },
+  { id: 'D', color: '#DC2626', label: 'อันตราย', desc: 'รุนแรงพอจะทำให้เครื่องเสียหาย' },
+];
+
+function velZoneIndex(v, bounds = VEL_DEFAULT_BOUNDS) {
+  if (v == null || Number.isNaN(Number(v))) return -1;
+  if (v < bounds[0]) return 0;
+  if (v < bounds[1]) return 1;
+  if (v < bounds[2]) return 2;
+  return 3;
+}
+
+function velZone(v, bounds = VEL_DEFAULT_BOUNDS) {
+  const i = velZoneIndex(v, bounds);
+  return i < 0 ? null : VEL_ZONES[i];
+}
+
+// Position (0-100 %) on a bar whose four zones have equal width; zone D is drawn up to 2.5x its lower bound.
+function velBarPercent(v, bounds = VEL_DEFAULT_BOUNDS) {
+  const i = velZoneIndex(v, bounds);
+  if (i < 0) return 0;
+  const lo = i === 0 ? 0 : bounds[i - 1];
+  const hi = i === 3 ? bounds[2] * 2.5 : bounds[i];
+  const frac = Math.min(1, Math.max(0, (v - lo) / (hi - lo)));
+  return (i + frac) * 25;
+}
 
 function formatDuration(ms) {
   const sec = Math.floor(ms / 1000);
@@ -133,6 +168,9 @@ function useDeviceList() {
 function useApiData(deviceId) {
   const [latest, setLatest] = useState(null);
   const [history, setHistory] = useState([]);
+  const [severity, setSeverity] = useState(null);
+  const deviceRef = useRef(deviceId); // always the currently selected device
+  deviceRef.current = deviceId;
   const [session, setSession] = useState({ label: 'unlabeled', trial: 0 });
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -160,6 +198,20 @@ function useApiData(deviceId) {
       if (res.ok) setHistory(await res.json());
     } catch (e) {
       // non-critical -- don't let a history hiccup override the main connection status
+    }
+  }, [deviceId]);
+
+  // Machine severity (velocity RMS, power-averaged over the last ~10 batches). A 404/old backend just leaves it null.
+  const fetchSeverity = useCallback(async () => {
+    if (!deviceId) return;
+    try {
+      const res = await fetch(`${API_BASE_URL}/severity?device_id=${deviceId}&n=10`);
+      if (res.ok) {
+        const data = await res.json();
+        if (deviceRef.current === deviceId) setSeverity(data); // drop a late answer for a device that is no longer selected
+      }
+    } catch (e) {
+      // non-critical
     }
   }, [deviceId]);
 
@@ -197,6 +249,7 @@ function useApiData(deviceId) {
     // screen, which looks like real data for the wrong device.
     setLatest(null);
     setHistory([]);
+    setSeverity(null);
     setError(null);
     setSession({ label: 'unlabeled', trial: 0 });
   }, [deviceId]);
@@ -208,19 +261,24 @@ function useApiData(deviceId) {
   useEffect(() => {
     let latestInterval = null;
     let historyInterval = null;
+    let severityInterval = null;
 
     function startPolling() {
       fetchLatest();
       fetchHistory();
+      fetchSeverity();
       // /latest is a single cheap row read -- poll it often for a "live" feel.
       // /history reads up to 30 rows per call -- poll it less often.
+      // /severity reads the last 10 rows (FFT per row) -- same pace as /latest so the zone follows the machine.
       latestInterval = setInterval(fetchLatest, 5000);
       historyInterval = setInterval(fetchHistory, 30000);
+      severityInterval = setInterval(fetchSeverity, 5000);
     }
 
     function stopPolling() {
       clearInterval(latestInterval);
       clearInterval(historyInterval);
+      clearInterval(severityInterval);
     }
 
     function handleVisibilityChange() {
@@ -238,9 +296,9 @@ function useApiData(deviceId) {
       stopPolling();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [fetchLatest, fetchHistory]);
+  }, [fetchLatest, fetchHistory, fetchSeverity]);
 
-  return { latest, history, session, error, loading, startSession, sessionBusy, sessionError };
+  return { latest, history, severity, session, error, loading, startSession, sessionBusy, sessionError };
 }
 
 function Panel({ title, right, children, className = '' }) {
@@ -299,14 +357,14 @@ function InfoTip({ text }) {
   );
 }
 
-function StatCard({ label, value, unit, tooltip }) {
+function StatCard({ label, value, unit, tooltip, accent }) {
   return (
     <div style={{ background: COLORS.panelAlt, border: `1px solid ${COLORS.border}` }} className="rounded-lg px-4 py-3">
       <div style={{ color: COLORS.textSecondary }} className="text-xs uppercase tracking-wider mb-1 flex items-center gap-1">
         {label}
         <InfoTip text={tooltip} />
       </div>
-      <div style={{ color: COLORS.textPrimary, fontFamily: '"JetBrains Mono", monospace' }} className="text-xl font-semibold">
+      <div style={{ color: accent || COLORS.textPrimary, fontFamily: '"JetBrains Mono", monospace' }} className="text-xl font-semibold">
         {value}<span style={{ color: COLORS.textSecondary }} className="text-xs ml-1">{unit}</span>
       </div>
     </div>
@@ -342,11 +400,104 @@ function SpectrumChart({ data, height = 200, maxFreq = 120, maxAmp = '' }) {
   );
 }
 
-function OverviewPage({ latest, history, session, startSession, sessionBusy, sessionError }) {
+// Machine severity card: velocity RMS (mm/s), ISO 10816-1 class I zone, the worst axis decides.
+// Uses /severity (power average over the last ~10 batches) so the zone does not flicker next to a boundary;
+// falls back to the single-batch value in /latest when /severity is not available.
+function SeverityPanel({ severity, latest }) {
+  const vel = severity?.velocity || latest?.velocity || null;
+  const bounds = vel?.zone_bounds || VEL_DEFAULT_BOUNDS;
+  const zone = vel && vel.max != null ? velZone(vel.max, bounds) : null;
+  const ts = severity?.timestamp || latest?.timestamp;
+  const ageMs = ts ? Date.now() - new Date(ts).getTime() : null;
+  const stale = ageMs !== null && ageMs > 15000;
+  const mono = { fontFamily: '"JetBrains Mono", monospace' };
+  const title = (
+    <span className="inline-flex items-center gap-1.5">
+      ระดับความรุนแรง · Velocity RMS (ISO 10816-1 Class I)
+      <InfoTip text={METRIC_INFO['Velocity RMS']} />
+    </span>
+  );
+
+  if (!vel || !zone) {
+    return (
+      <Panel title={title} className="lg:col-span-5">
+        <div style={{ color: COLORS.textSecondary }} className="text-sm py-2">
+          ยังไม่มีค่า velocity -- ยังไม่มีข้อมูล หรือ backend ยังเป็นเวอร์ชันเก่าที่ไม่มี /severity (deploy main.py ตัวใหม่ก่อน)
+        </div>
+      </Panel>
+    );
+  }
+
+  const pct = velBarPercent(vel.max, bounds);
+  return (
+    <Panel
+      title={title}
+      className="lg:col-span-5"
+      right={stale ? (
+        <span style={{ color: COLORS.amber, ...mono }} className="text-xs font-medium">ข้อมูลเก่า {formatDuration(ageMs)}</span>
+      ) : null}
+    >
+      <div style={{ opacity: stale ? 0.45 : 1 }}>
+        <div className="flex items-end justify-between gap-6 flex-wrap">
+          <div>
+            <div style={{ color: zone.color, ...mono }} className="text-4xl font-bold leading-none">
+              {Number(vel.max).toFixed(2)}
+              <span style={{ color: COLORS.textSecondary }} className="text-sm font-medium ml-2">mm/s RMS</span>
+            </div>
+            <div className="flex items-center gap-2 mt-2 flex-wrap">
+              <span style={{ background: zone.color, color: '#FFFFFF', ...mono }} className="text-xs font-bold px-2 py-0.5 rounded">ZONE {zone.id}</span>
+              <span style={{ color: zone.color }} className="text-sm font-semibold">{zone.label}</span>
+              <span style={{ color: COLORS.textSecondary }} className="text-xs">{zone.desc}</span>
+            </div>
+          </div>
+          <div className="flex gap-2">
+            {CHANNELS.map((ch) => {
+              const v = vel[ch.id];
+              const z = velZone(v, bounds);
+              const isMax = vel.max_axis === ch.id;
+              return (
+                <div key={ch.id} style={{ background: COLORS.panelAlt, border: `1px solid ${isMax && z ? z.color : COLORS.border}` }} className="rounded-lg px-3 py-2 text-center">
+                  <div style={{ color: COLORS.textSecondary }} className="text-xs">{ch.label}</div>
+                  <div style={{ color: z ? z.color : COLORS.textSecondary, ...mono }} className="text-base font-semibold">{v != null ? Number(v).toFixed(2) : '--'}</div>
+                  <div style={{ color: COLORS.textSecondary, ...mono }} className="text-xs">{z ? `Zone ${z.id}` : '\u00A0'}</div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="mt-4">
+          <div style={{ position: 'relative' }}>
+            <div style={{ display: 'flex', height: 10, borderRadius: 5, overflow: 'hidden' }}>
+              {VEL_ZONES.map((z) => <div key={z.id} style={{ flex: 1, background: z.color, opacity: 0.85 }} />)}
+            </div>
+            <div style={{ position: 'absolute', left: `${pct}%`, top: -4, width: 3, height: 18, background: COLORS.textPrimary, borderRadius: 2, transform: 'translateX(-1.5px)' }} />
+          </div>
+          <div style={{ display: 'flex', color: COLORS.textSecondary, fontSize: 11, ...mono }} className="mt-1.5">
+            <div style={{ flex: 1 }}>A &lt; {bounds[0]}</div>
+            <div style={{ flex: 1 }}>B {bounds[0]}-{bounds[1]}</div>
+            <div style={{ flex: 1 }}>C {bounds[1]}-{bounds[2]}</div>
+            <div style={{ flex: 1 }}>D &gt; {bounds[2]}</div>
+          </div>
+        </div>
+
+        <div style={{ color: COLORS.textSecondary }} className="text-xs mt-3">
+          ตัดสินจากแกนที่สูงสุด ({vel.max_axis ? vel.max_axis.toUpperCase() : '--'})
+          {severity ? ` · เฉลี่ยกำลัง ${severity.n_used} batch ≈ ${severity.window_s} วินาที` : ' · batch เดียว (1 วินาที)'}
+          {' '}· ย่านที่คำนวณ {vel.band_hz?.[0]}-{vel.band_hz?.[1]} Hz (ISO กำหนด 10-1000 Hz)
+        </div>
+      </div>
+    </Panel>
+  );
+}
+
+function OverviewPage({ latest, history, severity, session, startSession, sessionBusy, sessionError }) {
   const rmsTrendData = history.map((h, i) => ({ i, rms_x: h.rms_x, rms_y: h.rms_y, rms_z: h.rms_z }));
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-5 gap-4">
+      <SeverityPanel severity={severity} latest={latest} />
+
       <Panel title="การบันทึกเซสชัน" className="lg:col-span-5">
         <div className="flex items-center justify-between flex-wrap gap-3 mb-3">
           <div>
@@ -484,6 +635,10 @@ function SignalAnalysisPage({ latest, deviceId }) {
   const spectrum = zipSpectrum(spectrumSource?.spectrum_freqs, spectrumSource?.spectrum_mag);
   const waveform = zipWaveform(axisData?.raw, latest?.sample_rate || 500);
   const waveformDuration = waveform.length > 0 ? waveform[waveform.length - 1].t : 1;
+  // Velocity RMS (mm/s) of the SAME single batch the waveform / RMS / Crest / Kurtosis cards show (backend: latest.velocity).
+  const velBounds = latest?.velocity?.zone_bounds || VEL_DEFAULT_BOUNDS;
+  const velAxis = latest?.velocity?.[axis];
+  const velZoneObj = velAxis != null ? velZone(velAxis, velBounds) : null;
 
   const inputStyle = {
     background: COLORS.panelAlt,
@@ -527,7 +682,7 @@ function SignalAnalysisPage({ latest, deviceId }) {
           <div className="space-y-2 text-sm">
             <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>อัตราการสุ่มตัวอย่าง</span><span style={{ fontFamily: '"JetBrains Mono", monospace' }}>{latest?.sample_rate ?? '--'} Hz</span></div>
             <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>Window</span><span>Hanning</span></div>
-            <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>เซนเซอร์</span><span>ADXL335</span></div>
+            <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>เซนเซอร์</span><span>ADXL345</span></div>
             <div className="flex justify-between"><span style={{ color: COLORS.textSecondary }}>แกน</span><span>{axis.toUpperCase()}</span></div>
           </div>
         </Panel>
@@ -591,10 +746,11 @@ function SignalAnalysisPage({ latest, deviceId }) {
         </Panel>
       </div>
 
-      <div className="grid grid-cols-3 gap-4">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard label="RMS" value={axisData?.rms != null ? axisData.rms.toFixed(3) : '--'} unit="g" tooltip={METRIC_INFO['RMS']} />
         <StatCard label="Crest Factor" value={axisData?.crest_factor != null ? axisData.crest_factor.toFixed(2) : '--'} unit="" tooltip={METRIC_INFO['Crest Factor']} />
         <StatCard label="Kurtosis" value={axisData?.kurtosis != null ? axisData.kurtosis.toFixed(2) : '--'} unit="" tooltip={METRIC_INFO['Kurtosis']} />
+        <StatCard label="Velocity RMS" value={velAxis != null ? velAxis.toFixed(2) : '--'} unit={velZoneObj ? `mm/s · Zone ${velZoneObj.id}` : 'mm/s'} tooltip={METRIC_INFO['Velocity RMS']} accent={velZoneObj?.color} />
       </div>
     </div>
   );
@@ -612,6 +768,20 @@ function PredictionPage() {
 }
 
 function TrendPage({ history }) {
+  // Velocity RMS (mm/s) per stored batch, worst axis -- the ISO 10816-1 class I severity number. Bounds as in
+  // main.py VEL_ZONE_BOUNDS (history rows carry only the numbers; the zone letter is vel_zone).
+  const bounds = VEL_DEFAULT_BOUNDS;
+  const velData = history.map((h, i) => ({ i, v: h.vel_max }));
+  const velVals = velData.map((d) => d.v).filter((v) => v != null);
+  const hasVel = velVals.length > 0;
+  const velRms = hasVel ? Math.sqrt(velVals.reduce((a, v) => a + v * v, 0) / velVals.length) : null;
+  const velMax = hasVel ? Math.max(...velVals) : null;
+  const velMin = hasVel ? Math.min(...velVals) : null;
+  const yMax = Math.ceil(Math.max(bounds[2] * 1.25, (velMax || 0) * 1.1) * 2) / 2; // round up to 0.5 -> clean axis ticks
+  const zoneAreas = [[0, bounds[0]], [bounds[0], bounds[1]], [bounds[1], bounds[2]], [bounds[2], yMax]];
+  const fmt = (v) => (v != null ? v.toFixed(2) : '--');
+  const accent = (v) => velZone(v, bounds)?.color;
+
   const values = history.map((h) => h.rms_x).filter((v) => v != null);
   const avg = values.length ? (values.reduce((a, b) => a + b, 0) / values.length).toFixed(3) : '--';
   const max = values.length ? Math.max(...values).toFixed(3) : '--';
@@ -620,6 +790,37 @@ function TrendPage({ history }) {
 
   return (
     <div className="space-y-4">
+      <Panel title={<span className="inline-flex items-center gap-1.5">แนวโน้ม Velocity RMS (mm/s) · แกนที่สูงสุด · ISO 10816-1 Class I<InfoTip text={METRIC_INFO['Velocity RMS']} /></span>}>
+        {!hasVel ? (
+          <div style={{ color: COLORS.textSecondary }} className="text-sm py-8 text-center">
+            ยังไม่มีค่า velocity -- ยังไม่มีข้อมูล หรือ backend ยังเป็นเวอร์ชันเก่า (deploy main.py ตัวใหม่ก่อน)
+          </div>
+        ) : (
+          <ResponsiveContainer width="100%" height={220}>
+            <LineChart data={velData} margin={{ top: 10, right: 10, left: -10, bottom: 0 }}>
+              {zoneAreas.map(([lo, hi], k) => (
+                <ReferenceArea key={VEL_ZONES[k].id} y1={lo} y2={hi} fill={VEL_ZONES[k].color} fillOpacity={0.1} stroke="none" />
+              ))}
+              <CartesianGrid stroke={COLORS.border} strokeDasharray="2 4" />
+              <XAxis dataKey="i" stroke={COLORS.textSecondary} tick={{ fontSize: 10 }} />
+              <YAxis domain={[0, yMax]} allowDataOverflow tickFormatter={(v) => Number(v).toFixed(1)} stroke={COLORS.textSecondary} tick={{ fontSize: 10 }} />
+              <Tooltip formatter={(v) => [v != null ? `${Number(v).toFixed(2)} mm/s` : '--', 'Velocity RMS']} contentStyle={{ background: COLORS.panel, border: `1px solid ${COLORS.border}`, fontSize: 11 }} />
+              {bounds.map((b, k) => (
+                <ReferenceLine key={VEL_ZONES[k + 1].id} y={b} stroke={VEL_ZONES[k + 1].color} strokeDasharray="3 3" strokeOpacity={0.8}
+                  label={{ value: `${VEL_ZONES[k].id}/${VEL_ZONES[k + 1].id}  ${b}`, position: 'insideTopRight', fill: VEL_ZONES[k + 1].color, fontSize: 10 }} />
+              ))}
+              <Line type="monotone" dataKey="v" stroke={COLORS.textPrimary} strokeWidth={2} dot={false} isAnimationActive={false} />
+            </LineChart>
+          </ResponsiveContainer>
+        )}
+      </Panel>
+
+      <div className="grid grid-cols-3 gap-4">
+        <StatCard label="ค่าเฉลี่ย (RMS)" value={fmt(velRms)} unit="mm/s" accent={accent(velRms)} />
+        <StatCard label="ค่าสูงสุด" value={fmt(velMax)} unit="mm/s" accent={accent(velMax)} />
+        <StatCard label="ค่าต่ำสุด" value={fmt(velMin)} unit="mm/s" accent={accent(velMin)} />
+      </div>
+
       <Panel title="แนวโน้ม RMS (แกน X)">
         <ResponsiveContainer width="100%" height={200}>
           <LineChart data={chartData} margin={{ top: 10, right: 10, left: -10, bottom: 0 }}>
@@ -823,7 +1024,7 @@ export default function MotorFaultDashboard() {
     if (!selectedDevice && devices.length > 0) setSelectedDevice(devices[0]);
   }, [devices, selectedDevice]);
 
-  const { latest, history, session, error, loading, startSession, sessionBusy, sessionError } = useApiData(selectedDevice);
+  const { latest, history, severity, session, error, loading, startSession, sessionBusy, sessionError } = useApiData(selectedDevice);
   const active = PAGES.find((p) => p.id === page);
   const ActivePage = active.Component;
 
@@ -900,7 +1101,7 @@ export default function MotorFaultDashboard() {
         <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
           <div>
             <div style={{ fontFamily: '"Space Grotesk", sans-serif' }} className="text-xl font-bold">{active.label}</div>
-            <div style={{ color: COLORS.textSecondary }} className="text-sm mt-1">ADXL335 (GY-61) · เรือนลูกปืนด้าน DE · 6201</div>
+            <div style={{ color: COLORS.textSecondary }} className="text-sm mt-1">ADXL345 · เรือนลูกปืนด้าน DE · 6201</div>
           </div>
           <div className="flex items-center gap-3">
             {devices.length > 0 ? (
@@ -945,7 +1146,7 @@ export default function MotorFaultDashboard() {
           <div style={{ color: COLORS.textSecondary }} className="text-sm mb-4">กำลังโหลด...</div>
         )}
 
-        <ActivePage latest={latest} history={history} session={session} startSession={startSession} sessionBusy={sessionBusy} sessionError={sessionError} deviceId={selectedDevice} />
+        <ActivePage latest={latest} history={history} severity={severity} session={session} startSession={startSession} sessionBusy={sessionBusy} sessionError={sessionError} deviceId={selectedDevice} />
       </div>
     </div>
   );
