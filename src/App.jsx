@@ -1075,7 +1075,7 @@ function PredictionView({ data, info, error, deviceId }) {
       <Panel title="AI Prediction" right={<span style={{ color: COLORS.textSecondary }} className="text-xs">{deviceId || ''}{error && data ? ' \u00b7 connection problem, showing the last result' : ''}</span>}>
         {body}
       </Panel>
-      <AiModelInfo info={info} />
+      {/* <AiModelInfo info={info} /> */}
     </div>
   );
 }
