@@ -756,17 +756,334 @@ function SignalAnalysisPage({ latest, deviceId }) {
   );
 }
 
-function PredictionPage() {
+// ================================================================================================================
+// AI Prediction page -- DROP-IN for the placeholder `function PredictionPage() { ... }` in App.jsx.
+//   1. Delete the old PredictionPage (the "Model not trained yet." panel) and paste this whole file in its place.
+//   2. Nothing else changes: it uses only what App.jsx already has (React hooks, recharts LineChart / Line / XAxis /
+//      YAxis / CartesianGrid / Tooltip / ReferenceLine / ResponsiveContainer, Panel, COLORS, API_BASE_URL), and the
+//      page list already passes `deviceId` to every page (`{ id: 'prediction', ..., Component: PredictionPage }`).
+// Backend: GET /predict?device_id=..&n=6 and GET /predict/model (backend/ml_service.py).
+// ================================================================================================================
+const AI_POLL_MS = 5000;
+const AI_WINDOWS = 6; // 6 non-overlapping windows of 5 s = the newest 30 s
+const AI_CLASSES = ['normal', 'bpfi', 'bpfo', 'bsf', 'ftf'];
+const AI_STATE = {
+  normal: { label: 'NORMAL', color: COLORS.green },
+  watch: { label: 'WATCH', color: COLORS.amber },
+  alarm: { label: 'ALARM', color: COLORS.red },
+};
+const aiTime = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour12: false }) : '-');
+const aiMono = { fontFamily: '"JetBrains Mono", monospace' };
+
+function useAiPrediction(deviceId) {
+  const [data, setData] = useState(null);
+  const [info, setInfo] = useState(null);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    setData(null);
+    setError(null);
+    if (!deviceId) return undefined;
+    let cancelled = false;
+    const ctrl = new AbortController();
+
+    async function load() {
+      try {
+        const res = await fetch(`${API_BASE_URL}/predict?device_id=${encodeURIComponent(deviceId)}&n=${AI_WINDOWS}`, { signal: ctrl.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const body = await res.json();
+        if (!cancelled) {
+          setData(body);
+          setError(null);
+        }
+      } catch (e) {
+        if (!cancelled && e.name !== 'AbortError') setError(e.message || 'request failed');
+      }
+    }
+
+    async function loadInfo() {
+      try {
+        const res = await fetch(`${API_BASE_URL}/predict/model`, { signal: ctrl.signal });
+        if (res.ok && !cancelled) setInfo(await res.json());
+      } catch (e) {
+        /* the page works without the model card */
+      }
+    }
+
+    load();
+    loadInfo();
+    const timer = setInterval(() => {
+      if (!document.hidden) load();
+    }, AI_POLL_MS);
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+      clearInterval(timer);
+    };
+  }, [deviceId]);
+
+  return { data, info, error };
+}
+
+function AiChip({ color, children, title }) {
   return (
-    <Panel title="พยากรณ์ด้วย AI">
-      <div style={{ color: COLORS.textSecondary }} className="text-sm text-center py-16">
-        ยังไม่ได้เทรนโมเดล<br />
-        การจำแนกความผิดปกติ (Fault Classification), อายุการใช้งานคงเหลือ (Remaining Useful Life), และดัชนีสุขภาพ (Health Index) จะแสดงที่นี่หลังจากเพิ่มโมเดล Random Forest ในเฟสต่อไป
-      </div>
-    </Panel>
+    <span title={title} style={{ background: `${color}1A`, color, border: `1px solid ${color}55` }} className="inline-block rounded px-2 py-0.5 text-xs font-semibold tracking-wide">
+      {children}
+    </span>
   );
 }
 
+function AiNote({ color, title, children }) {
+  return (
+    <div style={{ border: `1px solid ${color}66`, background: `${color}12`, color: COLORS.textPrimary }} className="rounded-lg px-4 py-3 text-xs leading-relaxed">
+      {title && <div style={{ color }} className="font-semibold mb-0.5">{title}</div>}
+      {children}
+    </div>
+  );
+}
+
+function AiProbBars({ proba }) {
+  const entries = AI_CLASSES.filter((c) => c in proba).map((c) => [c, proba[c]]);
+  return (
+    <div className="space-y-1.5">
+      {entries.map(([c, p]) => (
+        <div key={c} className="flex items-center gap-2 text-xs">
+          <div style={{ width: 52, color: COLORS.textSecondary }} className="uppercase">{c}</div>
+          <div style={{ background: COLORS.panelAlt, border: `1px solid ${COLORS.border}`, height: 12 }} className="flex-1 rounded overflow-hidden">
+            <div style={{ width: `${Math.round(p * 100)}%`, height: '100%', background: c === 'normal' ? COLORS.green : COLORS.red }} />
+          </div>
+          <div style={{ width: 40, textAlign: 'right', color: COLORS.textPrimary, ...aiMono }}>{(p * 100).toFixed(0)}%</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function AiWindowStrip({ windows }) {
+  return (
+    <div className="flex gap-2 flex-wrap">
+      {windows.map((w, i) => {
+        const st = AI_STATE[w.state] || AI_STATE.normal;
+        return (
+          <div
+            key={w.t_end || i}
+            title={`${aiTime(w.t_end)}  detector ${w.detector ? w.detector.score : '-'}${w.detector && w.detector.flag ? ' (flag)' : ''}, classifier ${w.classifier ? w.classifier.label : '-'}`}
+            style={{ border: `1px solid ${st.color}`, background: `${st.color}1A`, minWidth: 64 }}
+            className="rounded px-2 py-1 text-center"
+          >
+            <div style={{ color: st.color }} className="text-xs font-semibold">{w.suspected_type ? w.suspected_type.toUpperCase() : 'OK'}</div>
+            <div style={{ color: COLORS.textSecondary, fontSize: 10, ...aiMono }}>{aiTime(w.t_end)}</div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function AiScoreChart({ windows, threshold }) {
+  const pts = windows.filter((w) => w.detector).map((w) => ({ t: aiTime(w.t_end), score: w.detector.score }));
+  if (pts.length < 2) return null;
+  return (
+    <div style={{ height: 140 }}>
+      <ResponsiveContainer width="100%" height="100%">
+        <LineChart data={pts} margin={{ top: 6, right: 12, bottom: 0, left: 0 }}>
+          <CartesianGrid stroke={COLORS.border} strokeDasharray="3 3" />
+          <XAxis dataKey="t" tick={{ fontSize: 10, fill: COLORS.textSecondary }} />
+          <YAxis domain={['auto', 'auto']} width={40} tick={{ fontSize: 10, fill: COLORS.textSecondary }} />
+          <Tooltip />
+          {threshold != null && (
+            <ReferenceLine y={threshold} stroke={COLORS.red} strokeDasharray="4 4" label={{ value: 'threshold', fontSize: 10, fill: COLORS.red, position: 'insideTopRight' }} />
+          )}
+          <Line type="monotone" dataKey="score" stroke={COLORS.cyan} strokeWidth={2} dot={{ r: 3 }} isAnimationActive={false} />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function AiModelInfo({ info }) {
+  if (!info) return null;
+  const card = info.card || {};
+  const loaded = info.loaded || {};
+  const errs = Object.entries(info.errors || {});
+  return (
+    <details style={{ border: `1px solid ${COLORS.border}`, background: COLORS.panelAlt }} className="rounded-lg px-4 py-3">
+      <summary style={{ color: COLORS.textPrimary }} className="text-sm font-medium cursor-pointer">Model info and validation status</summary>
+      <div style={{ color: COLORS.textPrimary }} className="mt-3 space-y-3 text-xs leading-relaxed">
+        {card.trained && <div><b>Trained:</b> {card.trained}</div>}
+        {(card.data || []).length > 0 && (
+          <div>
+            <b>Training data</b>
+            <ul className="list-disc ml-5 mt-1 space-y-0.5">{card.data.map((t) => <li key={t}>{t}</li>)}</ul>
+          </div>
+        )}
+        {card.models && (
+          <div>
+            <b>Models</b>
+            <ul className="list-disc ml-5 mt-1 space-y-0.5">
+              {Object.entries(card.models).map(([k, v]) => <li key={k}><span className="uppercase">{k}</span>: {v}</li>)}
+            </ul>
+          </div>
+        )}
+        {(card.evidence || []).length > 0 && (
+          <div>
+            <b>What has been measured</b>
+            <div className="overflow-x-auto mt-1">
+              <table className="w-full text-left" style={{ borderCollapse: 'collapse' }}>
+                <thead>
+                  <tr style={{ color: COLORS.textSecondary }}>
+                    <th className="py-1 pr-3 font-medium">Test</th>
+                    <th className="py-1 pr-3 font-medium">Result</th>
+                    <th className="py-1 font-medium">What it shows</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {card.evidence.map((e) => (
+                    <tr key={e.test} style={{ borderTop: `1px solid ${COLORS.border}`, verticalAlign: 'top' }}>
+                      <td className="py-1.5 pr-3">{e.test}</td>
+                      <td className="py-1.5 pr-3">{e.result}</td>
+                      <td style={{ color: COLORS.textSecondary }} className="py-1.5">{e.meaning}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+        {(card.limits || []).length > 0 && (
+          <div>
+            <b>Limits</b>
+            <ul className="list-disc ml-5 mt-1 space-y-0.5">{card.limits.map((t) => <li key={t}>{t}</li>)}</ul>
+          </div>
+        )}
+        <div style={{ color: COLORS.textSecondary }}>
+          Loaded: {Object.keys(loaded).length ? Object.entries(loaded).map(([k, v]) => `${k} ${v.file} (${v.feature_set || '?'}, ${v.n_features} features)`).join(' · ') : 'none'}
+          {info.runtime && info.runtime['scikit-learn'] ? ` · scikit-learn ${info.runtime['scikit-learn']}` : ''}
+        </div>
+        {errs.length > 0 && <div style={{ color: COLORS.red }}>{errs.map(([k, v]) => `${k}: ${v}`).join(' | ')}</div>}
+      </div>
+    </details>
+  );
+}
+
+function PredictionView({ data, info, error, deviceId }) {
+  let body;
+  if (!deviceId) {
+    body = <div style={{ color: COLORS.textSecondary }} className="text-sm text-center py-12">Select a device first.</div>;
+  } else if (!data) {
+    body = (
+      <div style={{ color: error ? COLORS.red : COLORS.textSecondary }} className="text-sm text-center py-12">
+        {error ? `Cannot reach the backend (${error}). Retrying every ${AI_POLL_MS / 1000} s.` : 'Loading prediction...'}
+      </div>
+    );
+  } else if (data.status !== 'ok') {
+    body = (
+      <div className="space-y-3">
+        <AiNote color={data.status === 'model_unavailable' ? COLORS.red : COLORS.amber} title={`No prediction: ${data.status.replace(/_/g, ' ')}`}>
+          {data.message}
+          {data.status === 'model_unavailable' && (
+            <div className="mt-1">
+              Copy <code>detector_iforest.joblib</code> and <code>classifier_rf.joblib</code> (from the training run, <code>ml_out/models/</code>) into <code>backend/models/</code> and redeploy.
+              {data.errors && <div style={aiMono} className="mt-1">{Object.entries(data.errors).map(([k, v]) => `${k}: ${v}`).join(' | ')}</div>}
+            </div>
+          )}
+        </AiNote>
+      </div>
+    );
+  } else {
+    const s = data.summary;
+    const st = AI_STATE[s.state] || AI_STATE.normal;
+    const valid = data.valid;
+    const color = valid ? st.color : COLORS.textSecondary;
+    const win = data.window || {};
+    const last = data.windows[data.windows.length - 1];
+    const chain = data.chain || {};
+    const card = (info && info.card) || {};
+    body = (
+      <div className="space-y-4">
+        {chain.match === false && (
+          <AiNote color={COLORS.red} title="Predictions are NOT valid: the live firmware samples differently from the training data">
+            <div>Trained on: {chain.training_text || chain.training} &middot; live (SERVING_CHAIN={chain.serving}): {chain.serving_text || chain.serving}</div>
+            {card.chain_warning && <div style={{ color: COLORS.textSecondary }} className="mt-1">{card.chain_warning}</div>}
+          </AiNote>
+        )}
+
+        <div style={{ border: `1px solid ${color}`, background: `${color}14` }} className="rounded-lg px-5 py-4 flex items-center justify-between flex-wrap gap-3">
+          <div>
+            <div style={{ color }} className="text-2xl font-semibold tracking-wide">
+              {st.label}{s.state !== 'normal' && s.suspected_type ? ` \u00b7 ${s.suspected_type.toUpperCase()}` : ''}
+            </div>
+            <div style={{ color: COLORS.textSecondary }} className="text-xs mt-1">
+              {s.counts.alarm} alarm / {s.counts.watch} watch / {s.counts.normal} normal of the last {s.n_windows} windows ({win.win_s} s each).
+              ALARM = detector and classifier both flag a fault; WATCH = only one of them does.
+            </div>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            {!valid && <AiChip color={COLORS.red}>NOT VALID</AiChip>}
+            {win.labels && win.labels.length > 0 && <AiChip color={COLORS.cyan} title="Session label stored with these batches (what the operator declared, not a model output)">DB label: {win.labels.join(', ')}</AiChip>}
+          </div>
+        </div>
+
+        <AiNote color={COLORS.amber}>
+          The classifier was trained on <b>synthetic</b> faults only and has not been validated on a real ADXL345 fault. A hit on an injected signal checks the pipeline, not detection of real damage.
+        </AiNote>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div style={{ background: COLORS.panelAlt, border: `1px solid ${COLORS.border}` }} className="rounded-lg px-4 py-3">
+            <div style={{ color: COLORS.textSecondary }} className="text-xs uppercase tracking-wider mb-2">Detector &middot; IsolationForest (healthy only)</div>
+            {last && last.detector ? (
+              <>
+                <div className="flex items-baseline gap-3">
+                  <div style={{ color: COLORS.textPrimary, ...aiMono }} className="text-xl font-semibold">{last.detector.score.toFixed(3)}</div>
+                  <div style={{ color: COLORS.textSecondary }} className="text-xs">threshold {data.detector ? data.detector.threshold.toFixed(3) : '-'}</div>
+                  <AiChip color={last.detector.flag ? COLORS.red : COLORS.green}>{last.detector.flag ? 'UNUSUAL' : 'USUAL'}</AiChip>
+                </div>
+                <div style={{ color: COLORS.textSecondary }} className="text-xs mt-2">Score of the newest window; higher = less like the healthy windows it was fitted on. It cannot name a fault type.</div>
+              </>
+            ) : <div style={{ color: COLORS.textSecondary }} className="text-xs">Detector model not loaded.</div>}
+          </div>
+          <div style={{ background: COLORS.panelAlt, border: `1px solid ${COLORS.border}` }} className="rounded-lg px-4 py-3">
+            <div style={{ color: COLORS.textSecondary }} className="text-xs uppercase tracking-wider mb-2">Classifier &middot; RandomForest (synthetic faults)</div>
+            {last && last.classifier ? (
+              <>
+                <div className="flex items-baseline gap-3 mb-2">
+                  <div style={{ color: last.classifier.label === 'normal' ? COLORS.green : COLORS.red, ...aiMono }} className="text-xl font-semibold uppercase">{last.classifier.label}</div>
+                  <div style={{ color: COLORS.textSecondary }} className="text-xs">confidence {(last.classifier.confidence * 100).toFixed(0)}%</div>
+                </div>
+                <AiProbBars proba={last.classifier.proba} />
+              </>
+            ) : <div style={{ color: COLORS.textSecondary }} className="text-xs">Classifier model not loaded.</div>}
+          </div>
+        </div>
+
+        <div>
+          <div style={{ color: COLORS.textSecondary }} className="text-xs uppercase tracking-wider mb-2">Windows, oldest to newest</div>
+          <AiWindowStrip windows={data.windows} />
+        </div>
+        <AiScoreChart windows={data.windows} threshold={data.detector ? data.detector.threshold : null} />
+
+        <div style={{ color: COLORS.textSecondary, ...aiMono }} className="text-xs">
+          newest window ends {aiTime(last && last.t_end)} &middot; {win.samples} samples at {win.fs} Hz &middot; {win.batches_used} batches in the unbroken run
+          {win.break_reason ? ` (older data skipped: ${win.break_reason})` : ''}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <Panel title="AI Prediction" right={<span style={{ color: COLORS.textSecondary }} className="text-xs">{deviceId || ''}{error && data ? ' \u00b7 connection problem, showing the last result' : ''}</span>}>
+        {body}
+      </Panel>
+      <AiModelInfo info={info} />
+    </div>
+  );
+}
+
+function PredictionPage({ deviceId }) {
+  const { data, info, error } = useAiPrediction(deviceId);
+  return <PredictionView data={data} info={info} error={error} deviceId={deviceId} />;
+}
 function TrendPage({ history }) {
   // Velocity RMS (mm/s) per stored batch, worst axis -- the ISO 10816-1 class I severity number. Bounds as in
   // main.py VEL_ZONE_BOUNDS (history rows carry only the numbers; the zone letter is vel_zone).
